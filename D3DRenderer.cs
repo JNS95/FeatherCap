@@ -18,20 +18,55 @@ sealed unsafe class D3DRenderer : IDisposable
             o.pos = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
             return o;
         }
-        // One texel holds two pixels: Y0 U Y1 V. Limited range BT.709.
+        // Limited range YCbCr to RGB; BT.709 for HD, BT.601 below.
+        float4 rgb(float y, float2 c) {
+            y = (y * 255 - 16) / 219; c = (c * 255 - 128) / 224;
+        #if HEIGHT >= 720
+            return float4(saturate(float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x)), 1);
+        #else
+            return float4(saturate(float3(y + 1.402 * c.y, y - 0.3441 * c.x - 0.7141 * c.y, y + 1.772 * c.x)), 1);
+        #endif
+        }
+        // Packed 4:2:2, one texel holds two pixels: Y0 U Y1 V (or U Y0 V Y1).
+        float4 packed422(int2 p, bool uyvy) {
+            float4 a = src.Load(int3(p.x >> 1, p.y, 0)), b = src.Load(int3(min((p.x >> 1) + 1, WIDTH / 2 - 1), p.y, 0));
+            if (uyvy) { a = a.yxwz; b = b.yxwz; }
+            return (p.x & 1) ? rgb(a.z, (a.yw + b.yw) * 0.5) : rgb(a.x, a.yw);
+        }
+        // Planar 4:2:0, the raw buffer is one 8 bit texture of WIDTH x HEIGHT * 3/2.
+        float at(int i) { return src.Load(int3(i % WIDTH, i / WIDTH, 0)).x; }
+        float2 chroma(int2 c) {
+            c = clamp(c, 0, int2(WIDTH / 2 - 1, HEIGHT / 2 - 1));
+        #if LAYOUT == 2
+            int i = WIDTH * (HEIGHT + c.y) + c.x * 2;
+            return float2(at(i), at(i + 1));
+        #else
+            int i = WIDTH * HEIGHT + c.y * (WIDTH / 2) + c.x, n = WIDTH * HEIGHT / 4;
+            return LAYOUT == 3 ? float2(at(i + n), at(i)) : float2(at(i), at(i + n));
+        #endif
+        }
+        float4 planar420(int2 p) {
+            float2 f = float2((p.x & 1) * 0.5, (p.y & 1) ? 0.25 : 0.75); // chroma sits left, between two rows
+            int2 c = int2(p.x >> 1, (p.y & 1) ? p.y >> 1 : (p.y >> 1) - 1);
+            float2 top = lerp(chroma(c), chroma(c + int2(1, 0)), f.x), bot = lerp(chroma(c + int2(0, 1)), chroma(c + int2(1, 1)), f.x);
+            return rgb(src.Load(int3(p, 0)).x, lerp(top, bot, f.y));
+        }
         float4 convert(V i) : SV_Target {
             int2 p = int2(i.pos.xy);
-            uint w, h; src.GetDimensions(w, h);
-            float4 a = src.Load(int3(p.x >> 1, p.y, 0));
-            float y = a.x; float2 c = a.yw;
-            if (p.x & 1) { y = a.z; c = (c + src.Load(int3(min((p.x >> 1) + 1, (int)w - 1), p.y, 0)).yw) * 0.5; }
-            y = (y * 255 - 16) / 219; c = (c * 255 - 128) / 224;
-            return float4(saturate(float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x)), 1);
+            if (FLIP) p.y = HEIGHT - 1 - p.y;
+        #if LAYOUT <= 1
+            return packed422(p, LAYOUT == 1);
+        #elif LAYOUT <= 4
+            return planar420(p);
+        #else
+            return float4(src.Load(int3(p, 0)).rgb, 1);
+        #endif
         }
         float4 scale(V i) : SV_Target { return src.Sample(smp, i.uv); }
         """;
 
-    readonly int _w, _h;
+    readonly int _w, _h, _rows, _stride;
+    readonly string _defines;
     IntPtr _dev, _ctx, _swap, _upload, _uploadSrv, _rgb, _rgbSrv, _rgbRtv, _backRtv, _vs, _psConvert, _psScale, _sampler;
     int _bw, _bh;
     long _size; // packed client size, written by the UI thread
@@ -49,9 +84,15 @@ sealed unsafe class D3DRenderer : IDisposable
 
     static void* Fn(IntPtr o, int slot) => (*(void***)o)[slot];
 
-    public D3DRenderer(IntPtr hwnd, int width, int height, int clientW, int clientH)
+    public D3DRenderer(IntPtr hwnd, PixelLayout layout, int width, int height, bool flip, int clientW, int clientH)
     {
         _w = width; _h = height;
+        // Decoded MJPEG arrives as BGRX. DXGI formats: 28 = RGBA8, 61 = R8, 87 = BGRA8.
+        bool rgb = layout is PixelLayout.Bgra or PixelLayout.Mjpeg, planar = layout is PixelLayout.Nv12 or PixelLayout.Yv12 or PixelLayout.I420;
+        var (texW, format) = rgb ? (_w, 87) : planar ? (_w, 61) : (_w / 2, 28);
+        _rows = planar ? _h * 3 / 2 : _h;
+        _stride = rgb ? _w * 4 : planar ? _w : _w * 2;
+        _defines = $"#define WIDTH {_w}\n#define HEIGHT {_h}\n#define LAYOUT {(rgb ? 5 : (int)layout)}\n#define FLIP {(flip ? 1 : 0)}\n";
         Resize(clientW, clientH);
         try
         {
@@ -60,7 +101,7 @@ sealed unsafe class D3DRenderer : IDisposable
             _dev = dev; _ctx = ctx;
             CreateSwapChain(hwnd);
 
-            _upload = Texture(_w / 2, _h, 28, usage: 2, bind: 8, cpu: 0x10000); // dynamic, R8G8B8A8
+            _upload = Texture(texW, _rows, format, usage: 2, bind: 8, cpu: 0x10000); // dynamic
             _uploadSrv = View(7, _upload);
             _rgb = Texture(_w, _h, 28, usage: 0, bind: 8 | 0x20, cpu: 0);
             _rgbSrv = View(7, _rgb);
@@ -127,7 +168,7 @@ sealed unsafe class D3DRenderer : IDisposable
 
     IntPtr Shader(string entry, string target, int slot)
     {
-        var src = Encoding.ASCII.GetBytes(Hlsl);
+        var src = Encoding.ASCII.GetBytes(_defines + Hlsl);
         int hr = D3DCompile(src, src.Length, null, 0, 0, entry, target, 0x8000, 0, out var blob, out var err);
         if (hr < 0)
         {
@@ -151,7 +192,10 @@ sealed unsafe class D3DRenderer : IDisposable
 
     public void Resize(int w, int h) => Interlocked.Exchange(ref _size, ((long)w << 32) | (uint)h);
 
-    public void Render(IntPtr yuy2)
+    /// <summary>Size in bytes of one frame as passed to Render.</summary>
+    public int FrameBytes => _stride * _rows;
+
+    public void Render(IntPtr pixels)
     {
         var (w, h) = Size;
         if (w <= 0 || h <= 0) return; // minimized
@@ -166,9 +210,8 @@ sealed unsafe class D3DRenderer : IDisposable
 
         Mapped m;
         DS.Check(((delegate* unmanaged<IntPtr, IntPtr, int, int, int, Mapped*, int>)Fn(_ctx, 14))(_ctx, _upload, 0, 4, 0, &m), "Bild hochladen");
-        int stride = _w * 2;
-        if (m.RowPitch == stride) Buffer.MemoryCopy((void*)yuy2, (void*)m.Data, (long)stride * _h, (long)stride * _h);
-        else for (int y = 0; y < _h; y++) Buffer.MemoryCopy((byte*)yuy2 + y * stride, (byte*)m.Data + y * m.RowPitch, stride, stride);
+        if (m.RowPitch == _stride) Buffer.MemoryCopy((void*)pixels, (void*)m.Data, FrameBytes, FrameBytes);
+        else for (int y = 0; y < _rows; y++) Buffer.MemoryCopy((byte*)pixels + (long)y * _stride, (byte*)m.Data + (long)y * m.RowPitch, _stride, _stride);
         ((delegate* unmanaged<IntPtr, IntPtr, int, void>)Fn(_ctx, 15))(_ctx, _upload, 0);
 
         ((delegate* unmanaged<IntPtr, int, void>)Fn(_ctx, 24))(_ctx, 4); // triangle list

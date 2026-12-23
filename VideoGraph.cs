@@ -9,44 +9,55 @@ sealed class VideoGraph : ISampleGrabberCB, IDisposable
     readonly IGraphBuilder _graph;
     readonly IBaseFilter _source, _grabberFilter, _null;
     readonly D3DRenderer? _renderer;
-    readonly int _frameBytes;
+    readonly JpegDecoder? _jpeg;
     long _lastFrame;
     int _frames;
     double _maxGap, _maxRender;
 
-    public string Format { get; }
+    public VideoMode Mode { get; }
+    /// <summary>All formats of the device that FeatherCap can show.</summary>
+    public List<VideoMode> Modes { get; }
     public int Frames => Volatile.Read(ref _frames);
     public volatile string? Error;
 
-    public VideoGraph(string deviceName, IntPtr hwnd, Size client)
+    public VideoGraph(CaptureDevice device, string? modeKey, IntPtr hwnd, Size client)
     {
-        var dev = DS.Devices(DS.VideoInputCategory).FirstOrDefault(d => d.Name == deviceName);
-        if (dev.Moniker == null) throw new InvalidOperationException("HD60 S nicht gefunden. Ist sie angeschlossen?");
-
         _graph = DS.Create<IGraphBuilder>(DS.FilterGraph);
-        _source = DS.Bind(dev.Moniker);
+        _source = DS.Bind(device.Moniker);
         _grabberFilter = DS.Create<IBaseFilter>(DS.SampleGrabber);
         _null = DS.Create<IBaseFilter>(DS.NullRenderer);
         try
         {
-            DS.Check(_graph.AddFilter(_source, "HD60 S"), "Quelle hinzufügen");
+            DS.Check(_graph.AddFilter(_source, "Quelle"), "Quelle hinzufügen");
             DS.Check(_graph.AddFilter(_grabberFilter, "Grabber"), "Grabber hinzufügen");
             DS.Check(_graph.AddFilter(_null, "Null"), "Null-Renderer hinzufügen");
 
             var grabber = (ISampleGrabber)_grabberFilter;
-            var want = new AMMediaType { majorType = DS.MediaVideo, subType = DS.SubYuy2, formatType = DS.FormatVideoInfo };
+            var pin = DS.Pins(_source).FirstOrDefault(p => DS.IsOutput(p) && Devices.Modes(p).Count > 0)
+                ?? throw new NotSupportedException("Das Gerät bietet kein unterstütztes Bildformat an.");
+            Modes = Devices.Modes(pin);
+            VideoMode? current = null;
+            if (((IAMStreamConfig)pin).GetFormat(out var cur) == 0) { current = Devices.ModeOf(cur, -1); DS.FreeMediaType(cur); }
+            var mode = Modes.FirstOrDefault(m => m.Key == modeKey) ?? Devices.Best(Modes, current)!;
+            if (mode.Cap >= 0) Devices.Apply(pin, mode); // -1: keep what the driver has set
+
+            var want = new AMMediaType { majorType = DS.MediaVideo, formatType = DS.FormatVideoInfo };
             DS.Check(grabber.SetMediaType(ref want), "Videoformat");
             DS.Check(grabber.SetCallback(this, 1), "Callback");
 
-            var pin = DS.Pins(_source).First(DS.IsOutput);
             var gp = DS.Pins(_grabberFilter);
             DS.Check(_graph.ConnectDirect(pin, gp.First(p => !DS.IsOutput(p)), IntPtr.Zero), "Video verbinden");
             DS.Check(_graph.ConnectDirect(gp.First(DS.IsOutput), DS.Pins(_null)[0], IntPtr.Zero), "Video verbinden");
 
-            var (w, h) = ReadFormat(pin, out var text);
-            Format = text;
-            _frameBytes = w * h * 2;
-            _renderer = new D3DRenderer(hwnd, w, h, client.Width, client.Height);
+            DS.Check(pin.ConnectionMediaType(out var mt), "Videoformat lesen");
+            var p = Marshal.AllocCoTaskMem(Marshal.SizeOf<AMMediaType>());
+            Marshal.StructureToPtr(mt, p, false);
+            var connected = Devices.ModeOf(p, mode.Cap);
+            bool flip = connected?.Layout == PixelLayout.Bgra && Marshal.ReadInt32(mt.pbFormat, 56) > 0; // RGB is stored bottom-up
+            DS.FreeMediaType(p);
+            Mode = connected ?? throw new NotSupportedException("Dieses Bildformat wird nicht unterstützt.");
+            if (Mode.Layout == PixelLayout.Mjpeg) _jpeg = new JpegDecoder(Mode.Width, Mode.Height);
+            _renderer = new D3DRenderer(hwnd, Mode.Layout, Mode.Width, Mode.Height, flip, client.Width, client.Height);
 
             DS.Check(((IMediaFilter)_graph).SetSyncSource(IntPtr.Zero), "Takt abschalten");
             DS.Check(((IMediaControl)_graph).Run(), "Video starten");
@@ -54,28 +65,23 @@ sealed class VideoGraph : ISampleGrabberCB, IDisposable
         catch { Dispose(); throw; }
     }
 
-    static (int, int) ReadFormat(IPin pin, out string text)
-    {
-        DS.Check(pin.ConnectionMediaType(out var mt), "Videoformat lesen");
-        var p = Marshal.AllocCoTaskMem(Marshal.SizeOf<AMMediaType>());
-        Marshal.StructureToPtr(mt, p, false);
-        text = Probe.Describe(p);
-        int w = Marshal.ReadInt32(mt.pbFormat, 52), h = Math.Abs(Marshal.ReadInt32(mt.pbFormat, 56));
-        DS.FreeMediaType(p);
-        return (w, h);
-    }
-
     int ISampleGrabberCB.SampleCB(double t, IntPtr s) => 0;
 
-    int ISampleGrabberCB.BufferCB(double t, IntPtr buf, int len)
+    unsafe int ISampleGrabberCB.BufferCB(double t, IntPtr buf, int len)
     {
-        if (Error != null || _renderer == null || len < _frameBytes) return 0;
+        if (Error != null || _renderer == null || (_jpeg == null && len < _renderer.FrameBytes)) return 0;
         long start = Stopwatch.GetTimestamp();
         if (_lastFrame != 0) _maxGap = Math.Max(_maxGap, Stopwatch.GetElapsedTime(_lastFrame, start).TotalMilliseconds);
         _lastFrame = start;
         try
         {
-            _renderer.Render(buf);
+            if (_jpeg == null) _renderer.Render(buf);
+            else
+            {
+                var pixels = _jpeg.Decode((byte*)buf, len);
+                if (pixels == null) return 0;
+                fixed (byte* p = pixels) _renderer.Render((IntPtr)p);
+            }
             _maxRender = Math.Max(_maxRender, Stopwatch.GetElapsedTime(start).TotalMilliseconds);
             Interlocked.Increment(ref _frames);
         }
@@ -97,6 +103,7 @@ sealed class VideoGraph : ISampleGrabberCB, IDisposable
     {
         try { ((IMediaControl)_graph).Stop(); } catch { } // returns after the last callback
         _renderer?.Dispose();
+        _jpeg?.Dispose();
         Marshal.FinalReleaseComObject(_null);
         Marshal.FinalReleaseComObject(_grabberFilter);
         Marshal.FinalReleaseComObject(_source);

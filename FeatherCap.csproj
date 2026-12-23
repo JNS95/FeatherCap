@@ -1,10 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <Product>FeatherCap</Product>
     <AssemblyTitle>FeatherCap</AssemblyTitle>
-    <Description>Schlanker Viewer für die Elgato HD60 S</Description>
+    <Description>Schlanker Viewer für Capture Cards</Description>
     <ApplicationIcon>assets/feathercap.ico</ApplicationIcon>
     <DebugType>none</DebugType>
     <TargetFramework>net10.0-windows</TargetFramework>

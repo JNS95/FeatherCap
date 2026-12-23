@@ -5,12 +5,13 @@ namespace FeatherCap;
 /// <summary>Audio pin -> sample grabber -> short ring buffer -> WASAPI.</summary>
 sealed class AudioGraph : ISampleGrabberCB, IDisposable
 {
-    const int Rate = 48000, Block = 4; // 16 bit stereo
-    static int Ms(int ms) => Rate / 1000 * ms * Block;
+    const int Block = 4; // the ring holds 16 bit stereo at the device's own rate
+    int _rate = 48000, _channels = 2;
+    int Ms(int ms) => (int)((long)_rate * ms / 1000) * Block;
 
     readonly IGraphBuilder _graph;
     readonly IBaseFilter _source, _grabberFilter, _null;
-    readonly byte[] _ring = new byte[Rate * Block]; // 1 s
+    readonly byte[] _ring = new byte[192000 * Block / 2]; // at least 0.5 s
     readonly object _lock = new();
     int _read, _count;
     int _chunk;
@@ -25,20 +26,20 @@ sealed class AudioGraph : ISampleGrabberCB, IDisposable
     public int BufferedMs { get { lock (_lock) return _count / Ms(1); } }
     public int ChunkMs => _chunk / Ms(1);
 
-    public AudioGraph(string deviceName, float volume)
+    public string Format => $"{_rate} Hz, {_channels} Kanäle";
+
+    public AudioGraph(CaptureDevice device, float volume)
     {
         Volume = volume;
-        var dev = DS.Devices(DS.AudioInputCategory).FirstOrDefault(d => d.Name == deviceName);
-        if (dev.Moniker == null) throw new InvalidOperationException("Ton der HD60 S nicht gefunden.");
 
         _graph = DS.Create<IGraphBuilder>(DS.FilterGraph);
-        _source = DS.Bind(dev.Moniker);
+        _source = DS.Bind(device.Moniker);
         _grabberFilter = DS.Create<IBaseFilter>(DS.SampleGrabber);
         _null = DS.Create<IBaseFilter>(DS.NullRenderer);
         _thread = new Thread(Render) { IsBackground = true, Name = "Audio" };
         try
         {
-            DS.Check(_graph.AddFilter(_source, "HD60 S Audio"), "Tonquelle");
+            DS.Check(_graph.AddFilter(_source, "Ton"), "Tonquelle");
             DS.Check(_graph.AddFilter(_grabberFilter, "Grabber"), "Grabber");
             DS.Check(_graph.AddFilter(_null, "Null"), "Null-Renderer");
 
@@ -48,16 +49,17 @@ sealed class AudioGraph : ISampleGrabberCB, IDisposable
             DS.Check(grabber.SetCallback(this, 1), "Callback");
 
             var pin = DS.Pins(_source).First(DS.IsOutput);
+            PreferStereo48(pin);
             // Capture filters default to ~500 ms buffers; ask for 10 ms.
             if (pin is IAMBufferNegotiation neg)
             {
-                var props = new AllocatorProperties { cBuffers = 8, cbBuffer = Ms(10), cbAlign = -1, cbPrefix = -1 };
+                var props = new AllocatorProperties { cBuffers = 8, cbBuffer = ReadBytesPerSecond(pin) / 100 / 8 * 8, cbAlign = -1, cbPrefix = -1 };
                 neg.SuggestAllocatorProperties(ref props);
             }
             var gp = DS.Pins(_grabberFilter);
             DS.Check(_graph.ConnectDirect(pin, gp.First(p => !DS.IsOutput(p)), IntPtr.Zero), "Ton verbinden");
             DS.Check(_graph.ConnectDirect(gp.First(DS.IsOutput), DS.Pins(_null)[0], IntPtr.Zero), "Ton verbinden");
-            CheckFormat(pin);
+            ReadFormat(pin);
 
             ((IMediaFilter)_graph).SetSyncSource(IntPtr.Zero);
             _thread.Start();
@@ -66,17 +68,62 @@ sealed class AudioGraph : ISampleGrabberCB, IDisposable
         catch { Dispose(); throw; }
     }
 
-    static void CheckFormat(IPin pin)
+    void ReadFormat(IPin pin)
     {
         DS.Check(pin.ConnectionMediaType(out var mt), "Tonformat lesen");
         int ch = Marshal.ReadInt16(mt.pbFormat, 2), rate = Marshal.ReadInt32(mt.pbFormat, 4), bits = Marshal.ReadInt16(mt.pbFormat, 14);
         Marshal.FreeCoTaskMem(mt.pbFormat);
-        if (ch != 2 || rate != Rate || bits != 16) throw new NotSupportedException($"Tonformat {rate} Hz/{ch}ch/{bits}bit wird nicht unterstützt.");
+        if (ch < 1 || rate is < 8000 or > 192000 || bits != 16) throw new NotSupportedException($"Tonformat {rate} Hz/{ch}ch/{bits}bit wird nicht unterstützt.");
+        (_rate, _channels) = (rate, ch);
+    }
+
+    /// <summary>Selects 48 kHz stereo 16 bit when the device lists it.</summary>
+    static void PreferStereo48(IPin pin)
+    {
+        if (pin is not IAMStreamConfig cfg || cfg.GetNumberOfCapabilities(out int n, out int size) != 0) return;
+        var caps = Marshal.AllocCoTaskMem(Math.Max(size, 128));
+        for (int i = 0, done = 0; i < n && done == 0; i++)
+        {
+            if (cfg.GetStreamCaps(i, out var p, caps) != 0) continue;
+            var mt = Marshal.PtrToStructure<AMMediaType>(p);
+            if (mt.formatType == DS.FormatWave && mt.pbFormat != 0 && Marshal.ReadInt16(mt.pbFormat) == 1 && Marshal.ReadInt16(mt.pbFormat, 2) == 2
+                && Marshal.ReadInt32(mt.pbFormat, 4) == 48000 && Marshal.ReadInt16(mt.pbFormat, 14) == 16 && cfg.SetFormat(p) == 0) done = 1;
+            DS.FreeMediaType(p);
+        }
+        Marshal.FreeCoTaskMem(caps);
+    }
+
+    static int ReadBytesPerSecond(IPin pin)
+    {
+        int bytes = 192000;
+        if (pin is IAMStreamConfig cfg && cfg.GetFormat(out var p) == 0)
+        {
+            var mt = Marshal.PtrToStructure<AMMediaType>(p);
+            if (mt.formatType == DS.FormatWave && mt.pbFormat != 0) bytes = Marshal.ReadInt32(mt.pbFormat, 8);
+            DS.FreeMediaType(p);
+        }
+        return bytes;
     }
 
     int ISampleGrabberCB.SampleCB(double t, IntPtr s) => 0;
 
-    int ISampleGrabberCB.BufferCB(double t, IntPtr buf, int len)
+    byte[] _stereo = [];
+
+    unsafe int ISampleGrabberCB.BufferCB(double t, IntPtr buf, int len)
+    {
+        if (_channels == 2) return Push(buf, len);
+        // Mono is doubled, surround is cut to its front pair.
+        int frames = len / (2 * _channels);
+        if (_stereo.Length < frames * Block) _stereo = new byte[frames * Block];
+        fixed (byte* p = _stereo)
+        {
+            var src = (short*)buf; var dst = (short*)p;
+            for (int i = 0; i < frames; i++, src += _channels, dst += 2) { dst[0] = src[0]; dst[1] = src[_channels == 1 ? 0 : 1]; }
+            return Push((IntPtr)p, frames * Block);
+        }
+    }
+
+    int Push(IntPtr buf, int len)
     {
         len -= len % Block;
         if (len <= 0 || len > _ring.Length) return 0;
@@ -128,7 +175,7 @@ sealed class AudioGraph : ISampleGrabberCB, IDisposable
         try
         {
             var fmt = stackalloc byte[18];
-            *(short*)fmt = 1; *(short*)(fmt + 2) = 2; *(int*)(fmt + 4) = Rate; *(int*)(fmt + 8) = Rate * Block;
+            *(short*)fmt = 1; *(short*)(fmt + 2) = 2; *(int*)(fmt + 4) = _rate; *(int*)(fmt + 8) = _rate * Block;
             *(short*)(fmt + 12) = Block; *(short*)(fmt + 14) = 16; *(short*)(fmt + 16) = 0;
             // event callback | auto convert | default quality resampler
             DS.Check(client.Initialize(0, unchecked((int)0x88040000), 300000, 0, (IntPtr)fmt, IntPtr.Zero), "Tonausgabe");

@@ -5,10 +5,11 @@ namespace FeatherCap;
 
 sealed class ViewerForm : Form
 {
-    const string VideoName = "Game Capture HD60 S", AudioName = "Game Capture HD60 S Audio";
+    const string NoAudio = "-";
     static readonly string SettingsPath = Path.Combine(AppContext.BaseDirectory, "settings.json");
 
-    sealed record Settings(int Volume = 100, bool Muted = false, bool TopMost = false);
+    sealed record Settings(int Volume = 100, bool Muted = false, bool TopMost = false,
+        string? VideoId = null, string? VideoName = null, string? Audio = null, string? Mode = null);
 
     // Direct3D owns this window's content; status text lives in a separate label.
     sealed class Surface : Control
@@ -24,6 +25,11 @@ sealed class ViewerForm : Form
         BackColor = Color.Black, Font = new Font("Segoe UI", 14), Text = "Verbinde …"
     };
     readonly System.Windows.Forms.Timer _timer = new() { Interval = 1000 };
+    // Empty selections mean "automatic"; _audioChoice may also be NoAudio.
+    string? _videoId, _videoName, _audioChoice, _modeKey;
+    readonly bool _keepSettings;
+    CaptureDevice? _device;
+    readonly ToolStripMenuItem _miVideo = new("Bildquelle"), _miMode = new("Bildformat"), _miAudio = new("Tonquelle");
     VideoGraph? _video;
     AudioGraph? _audio;
     string _audioError = "";
@@ -49,9 +55,11 @@ sealed class ViewerForm : Form
     public string Status => _video != null ? "ok" : _message.Text;
     public string AudioStatus => _audio == null ? _audioError : _audio.Error ?? "ok";
 
-    public ViewerForm(bool forceMute)
+    public ViewerForm(bool forceMute, string? modeKey = null)
     {
         var s = LoadSettings();
+        (_videoId, _videoName, _audioChoice, _modeKey) = (s.VideoId, s.VideoName, s.Audio, modeKey ?? s.Mode);
+        _keepSettings = !forceMute;
         _volume = Math.Clamp(s.Volume, 0, 100);
         _muted = s.Muted || forceMute;
         Text = "FeatherCap";
@@ -78,7 +86,7 @@ sealed class ViewerForm : Form
             _timer.Stop();
             Disconnect();
             SetThreadExecutionState(0x80000000);
-            if (!forceMute) Save();
+            Save();
         };
     }
 
@@ -94,15 +102,80 @@ sealed class ViewerForm : Form
         var size = new ToolStripMenuItem("Fenstergröße");
         foreach (var (text, w, h) in new[] { ("1280 × 720", 1280, 720), ("1600 × 900", 1600, 900), ("1920 × 1080 (Original)", 1920, 1080) })
             size.DropDownItems.Add(text, null, (_, _) => SetWindowSize(w, h));
+        foreach (var mi in new[] { _miVideo, _miMode, _miAudio }) mi.DropDownItems.Add("…"); // filled when opened
+        _miVideo.DropDownOpening += (_, _) => FillVideoMenu();
+        _miMode.DropDownOpening += (_, _) => FillModeMenu();
+        _miAudio.DropDownOpening += (_, _) => FillAudioMenu();
+        var report = new ToolStripMenuItem("Diagnosebericht speichern …", null, (_, _) => SaveReport());
         var reconnect = new ToolStripMenuItem("Neu verbinden", null, (_, _) => Reconnect());
         var exit = new ToolStripMenuItem("Beenden", null, (_, _) => Close()) { ShortcutKeyDisplayString = "Alt+F4" };
 
-        _menu.Items.AddRange([_miFull, size, _miTop, new ToolStripSeparator(),
+        _menu.Items.AddRange([_miVideo, _miMode, _miAudio, new ToolStripSeparator(), _miFull, size, _miTop, new ToolStripSeparator(),
             _miVolume, new ToolStripControlHost(_slider) { AutoSize = false, Size = _slider.Size }, _miMute, new ToolStripSeparator(),
-            _miStats, reconnect, new ToolStripSeparator(), exit]);
+            _miStats, report, reconnect, new ToolStripSeparator(), exit]);
         _menu.Opening += (_, _) => { WakeCursor(); SyncMenu(); };
         _menu.Closed += (_, _) => WakeCursor();
         _surface.ContextMenuStrip = _message.ContextMenuStrip = _menu;
+    }
+
+    static void Refill(ToolStripMenuItem menu, IEnumerable<(string Text, bool Checked, Action Click)> items)
+    {
+        while (menu.DropDownItems.Count > 0) menu.DropDownItems[0].Dispose();
+        foreach (var (text, on, click) in items)
+            menu.DropDownItems.Add(new ToolStripMenuItem(text.Replace("&", "&&"), null, (_, _) => click()) { Checked = on });
+    }
+
+    void FillVideoMenu() => Refill(_miVideo, Devices.Video().Select(d => (d.Name, _device?.Id == d.Id, (Action)(() => SelectVideo(d))))
+        .Prepend(("Automatisch", string.IsNullOrEmpty(_videoId), () => SelectVideo(null))));
+
+    void FillModeMenu()
+    {
+        // Resolutions below 720p are hidden unless the device offers nothing else.
+        var modes = _video?.Modes ?? [];
+        if (modes.Any(m => m.Height >= 720)) modes = modes.Where(m => m.Height >= 720).ToList();
+        Refill(_miMode, modes.Select(m => (m.Label, _modeKey == m.Key, (Action)(() => SelectMode(m.Key))))
+            .Prepend(("Automatisch" + (string.IsNullOrEmpty(_modeKey) && _video != null ? $" ({_video.Mode.Label})" : ""), string.IsNullOrEmpty(_modeKey), () => SelectMode(null))));
+    }
+
+    void FillAudioMenu() => Refill(_miAudio, Devices.Audio().Select(d => (d.Name, _audioChoice == d.Name, (Action)(() => SelectAudio(d.Name))))
+        .Prepend(("Kein Ton", _audioChoice == NoAudio, () => SelectAudio(NoAudio)))
+        .Prepend(("Automatisch (passend zur Bildquelle)", string.IsNullOrEmpty(_audioChoice), () => SelectAudio(null))));
+
+    void SelectVideo(CaptureDevice? d)
+    {
+        // Formats and sound belong to the old device.
+        (_videoId, _videoName, _modeKey, _audioChoice) = (d?.Id, d?.Name, null, null);
+        Save();
+        Reconnect();
+    }
+
+    void SelectMode(string? key)
+    {
+        _modeKey = key;
+        Save();
+        Reconnect();
+    }
+
+    void SelectAudio(string? name)
+    {
+        _audioChoice = name;
+        Save();
+        _audio?.Dispose(); _audio = null; _audioError = "";
+        ReleaseCom();
+        if (_video != null) ConnectAudio();
+        UpdateTitle();
+    }
+
+    public string CreateReport() => Report.Create(_device,
+        $"Bild: {Status.ReplaceLineEndings(" ")} {_video?.Mode.Label} {_fps} fps\r\nTon: {AudioStatus} {_audio?.Format} Puffer {_audio?.BufferedMs} ms, Aussetzer {_audio?.Underruns}");
+
+    void SaveReport()
+    {
+        using var dlg = new SaveFileDialog { FileName = "FeatherCap-Diagnose.txt", Filter = "Textdatei|*.txt" };
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+        try { File.WriteAllText(dlg.FileName, CreateReport()); }
+        catch (Exception ex) { MessageBox.Show(this, ex.Message, "FeatherCap", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        ReleaseCom();
     }
 
     void SyncMenu()
@@ -135,7 +208,15 @@ sealed class ViewerForm : Form
     {
         try
         {
-            _video = new VideoGraph(VideoName, _surface.Handle, _surface.ClientSize);
+            _device = Devices.PickVideo(Devices.Video(), _videoId, _videoName);
+            if (_device == null)
+            {
+                ShowMessage((string.IsNullOrEmpty(_videoId) ? "Keine Capture Card gefunden." : $"„{_videoName}“ ist nicht angeschlossen.")
+                    + "\n\nMit Rechtsklick → Bildquelle kannst du ein Gerät auswählen.");
+                _retryIn = 3;
+                return;
+            }
+            _video = new VideoGraph(_device, _modeKey, _surface.Handle, _surface.ClientSize);
             _message.Visible = false;
             SetThreadExecutionState(0x80000003); // keep display and system awake while playing with a controller
         }
@@ -160,13 +241,20 @@ sealed class ViewerForm : Form
 
     void ConnectAudio()
     {
-        try { _audio = new AudioGraph(AudioName, Gain); _audioError = ""; }
+        if (_audioChoice == NoAudio || _device == null) { _audioError = "ok"; return; }
+        try
+        {
+            var source = Devices.PickAudio(Devices.Audio(), _audioChoice, _device)
+                ?? throw new InvalidOperationException("Tonquelle nicht gefunden, bitte per Rechtsklick wählen");
+            _audio = new AudioGraph(source, Gain);
+            _audioError = "";
+        }
         catch (Exception ex) { _audio = null; _audioError = ex.Message; }
     }
 
     void Disconnect()
     {
-        _audio?.Dispose(); _audio = null;
+        _audio?.Dispose(); _audio = null; _audioError = "";
         _video?.Dispose(); _video = null;
         ReleaseCom();
     }
@@ -198,7 +286,7 @@ sealed class ViewerForm : Form
             _retryIn = 2;
             return;
         }
-        if (_audio == null && --_retryIn <= 0) { ConnectAudio(); _retryIn = 5; }
+        if (_audio == null && _audioChoice != NoAudio && --_retryIn <= 0) { ConnectAudio(); _retryIn = 5; }
         UpdateTitle();
         if (_fullscreen && !_cursorHidden && !_menu.Visible && Environment.TickCount64 - _lastMove > 2000) { Cursor.Hide(); _cursorHidden = true; }
     }
@@ -255,7 +343,7 @@ sealed class ViewerForm : Form
         if (Text != t) Text = t;
         if (_showStats)
             _statsOverlay.ShowText(this, PictureArea, _video == null ? "Kein Bild" :
-                $"{_fps} fps   {_video.Format}\nTonpuffer {_audio?.BufferedMs} ms   Aussetzer {_audio?.Underruns}   Ton: {AudioStatus}");
+                $"{_fps} fps   {_device?.Name}   {_video.Mode.Label}\nTonpuffer {_audio?.BufferedMs} ms   Aussetzer {_audio?.Underruns}   Ton: {AudioStatus}");
     }
 
     void WakeCursor()
@@ -309,7 +397,8 @@ sealed class ViewerForm : Form
 
     void Save()
     {
-        try { File.WriteAllText(SettingsPath, JsonSerializer.Serialize(new Settings(_volume, _muted, TopMost))); } catch { }
+        if (!_keepSettings) return;
+        try { File.WriteAllText(SettingsPath, JsonSerializer.Serialize(new Settings(_volume, _muted, TopMost, _videoId, _videoName, _audioChoice, _modeKey))); } catch { }
     }
 
     [DllImport("kernel32.dll")]

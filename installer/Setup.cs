@@ -101,7 +101,7 @@ static partial class Setup
         dynamic link = shell.CreateShortcut(path);
         link.TargetPath = target;
         link.WorkingDirectory = Dir;
-        link.Description = "Viewer für die Elgato HD60 S";
+        link.Description = "Viewer für Capture Cards";
         link.Save();
     }
 
@@ -162,7 +162,7 @@ static partial class Setup
             Label title = new Label { Text = App, Font = new Font("Segoe UI Semibold", 18), AutoSize = true, Location = new Point(127, 16) };
             Label info = new Label
             {
-                Text = "Schlanker Viewer für die Elgato HD60 S.\nWird nur für dein Benutzerkonto installiert.",
+                Text = "Schlanker Viewer für Capture Cards.\nWird nur für dein Benutzerkonto installiert.",
                 AutoSize = true, ForeColor = Color.DimGray, Location = new Point(130, 56)
             };
             Controls.AddRange(new Control[] { logo, title, info, desktop, start, install, cancel });
