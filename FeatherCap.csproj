@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <Version>1.0.0</Version>
+    <Product>FeatherCap</Product>
+    <AssemblyTitle>FeatherCap</AssemblyTitle>
+    <Description>Schlanker Viewer für die Elgato HD60 S</Description>
+    <ApplicationIcon>assets/feathercap.ico</ApplicationIcon>
+    <DebugType>none</DebugType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <PlatformTarget>x64</PlatformTarget>
+    <AssemblyName>FeatherCap</AssemblyName>
+    <RootNamespace>FeatherCap</RootNamespace>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <TieredPGO>false</TieredPGO>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="assets/feathercap.ico" LogicalName="icon" />
+    <Compile Remove="installer/**;out/**;dist/**;dist-neu/**" />
+  </ItemGroup>
+</Project>
