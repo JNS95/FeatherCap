@@ -54,6 +54,10 @@ Das Setup liegt danach in `out`. `assets/make_logo.py` erzeugt Logo und Icon neu
 
 Diagnose: `FeatherCap.exe --report <datei>` listet Geräte und Formate, `--bench <sekunden> <datei> [format]` läuft stumm und protokolliert Messwerte.
 
+## Lizenz
+
+[MIT](LICENSE)
+
 ---
 
 Privates Projekt, nicht mit Elgato oder Corsair verbunden. Elgato ist eine Marke der jeweiligen Inhaber.
